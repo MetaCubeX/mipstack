@@ -15,9 +15,6 @@ import (
 const (
 	// udpHeaderSize is the fixed UDP header length.
 	udpHeaderSize = 8
-	// udpDefaultReceiveCapacity bounds retained payload and queue metadata per
-	// socket unless the application selects another value.
-	udpDefaultReceiveCapacity = 4 * 1024 * 1024
 	// udpDatagramMetadataSize conservatively accounts for the slice and source
 	// address retained alongside each payload. In particular, empty datagrams
 	// must consume capacity so they cannot grow the queue without bound.
