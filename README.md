@@ -1241,6 +1241,15 @@ delaying the data until `Accept` would not implement RFC 7413. The current
 `DialTCP` API has no early-data argument, so a partial client implementation
 would not benefit existing consumers.
 
+## Low-memory builds
+
+Building with `-tags with_low_memory` reduces idle TCP buffer retention (1 KiB
+minimum initial send chunk, 16 KiB maximum reusable acknowledged send chunk,
+32 retained drained read-chunk slots, and fitted first-chunk allocation over
+undersized small spares) and lowers the default per-socket UDP receive queue
+capacity from 4 MiB to 256 KiB. Standard builds retain the existing defaults,
+and explicit `Config` or per-socket buffer settings continue to take precedence.
+
 ## License
 
 MIPS is licensed under the Mozilla Public License 2.0. See `LICENSE`.
