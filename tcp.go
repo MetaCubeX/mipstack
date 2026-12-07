@@ -10971,13 +10971,76 @@ func tcpSACKOptions(pieces []tcpReceivedPiece, recent uint32, maximumBlocks int,
 	}
 	var recentBlock TCPSACKBlock
 	haveRecent := false
-	for index := 0; index < len(pieces); {
-		block, next := tcpReceivedSACKBlockForward(pieces, index)
-		if tcpSequenceGreaterEqual(recent, block.LeftEdge) && tcpSequenceLess(recent, block.RightEdge) {
-			recentBlock, haveRecent = block, true
-			break
+
+	recentLeft, recentRight := -1, -1
+	if len(pieces) > 0 {
+		base := pieces[0].sequence
+		if tcpSequenceGreaterEqual(recent, base) {
+			target := recent - base
+			lo, hi := 0, len(pieces)
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if pieces[mid].sequence-base <= target {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+
+			pos := lo - 1
+			if pos >= 0 {
+				piece := pieces[pos]
+				right := piece.sequence + uint32(len(piece.payload))
+				if piece.fin {
+					right++
+				}
+
+				if tcpSequenceLess(recent, right) {
+					block := TCPSACKBlock{LeftEdge: piece.sequence, RightEdge: right}
+					l, r := pos, pos
+
+					for l > 0 {
+						prev := pieces[l-1]
+						prevEnd := prev.sequence + uint32(len(prev.payload))
+						if prev.fin {
+							prevEnd++
+						}
+
+						if tcpSequenceGreater(block.LeftEdge, prevEnd) {
+							break
+						}
+
+						block.LeftEdge = prev.sequence
+						if tcpSequenceGreater(prevEnd, block.RightEdge) {
+							block.RightEdge = prevEnd
+						}
+
+						l--
+					}
+
+					for r+1 < len(pieces) {
+						nxt := pieces[r+1]
+						if tcpSequenceGreater(nxt.sequence, block.RightEdge) {
+							break
+						}
+
+						nxtEnd := nxt.sequence + uint32(len(nxt.payload))
+						if nxt.fin {
+							nxtEnd++
+						}
+
+						if tcpSequenceGreater(nxtEnd, block.RightEdge) {
+							block.RightEdge = nxtEnd
+						}
+
+						r++
+					}
+
+					recentBlock, haveRecent = block, true
+					recentLeft, recentRight = l, r
+				}
+			}
 		}
-		index = next
 	}
 	var ordered [4]TCPSACKBlock
 	count := 0
@@ -10990,6 +11053,12 @@ func tcpSACKOptions(pieces []tcpReceivedPiece, recent uint32, maximumBlocks int,
 		count++
 	}
 	for index := len(pieces) - 1; index >= 0 && count < maximumBlocks; {
+		if haveRecent && index >= recentLeft && index <= recentRight {
+			index = recentLeft - 1
+
+			continue
+		}
+
 		block, previous := tcpReceivedSACKBlockBackward(pieces, index)
 		index = previous
 		if haveRecent && block == recentBlock {
@@ -11091,8 +11160,30 @@ func tcpDuplicateSACKBlock(sequence uint32, payloadLength int, fin bool, receive
 	if incomingStart >= incomingEnd {
 		return TCPSACKBlock{}, false
 	}
-	for _, piece := range pieces {
+
+	lo, hi := 0, len(pieces)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		piece := pieces[mid]
+		pieceEnd := (piece.sequence - receiveNext) + uint32(len(piece.payload))
+		if piece.fin {
+			pieceEnd++
+		}
+
+		if pieceEnd <= incomingStart {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+
+	for i := lo; i < len(pieces); i++ {
+		piece := pieces[i]
 		pieceStart := piece.sequence - receiveNext
+		if pieceStart >= incomingEnd {
+			break
+		}
+
 		pieceEnd := pieceStart + uint32(len(piece.payload))
 		if piece.fin {
 			pieceEnd++
@@ -12104,6 +12195,53 @@ func (c *TCPConn) receiveTCPOutOfOrder(receiveNext *uint32, receiveWindow uint32
 		}
 		return false, false
 	}
+
+	// Fast path for non-FIN out-of-order data strictly after the existing
+	// normalized queue: avoids full-slice overlap scanning and sorting.
+	if !fin && len(payload) != 0 && distance > 0 {
+		existing := *outOfOrder
+		if len(existing) == 0 {
+			if maximumPayload := int(receiveWindow - distance); len(payload) > maximumPayload {
+				payload = payload[:maximumPayload]
+			}
+
+			if len(payload) != 0 && len(payload) <= limit {
+				retained := retainTCPPayload(payload, owner)
+				*outOfOrder = []tcpReceivedPiece{{sequence: sequence, payload: retained}}
+				*outOfOrderBytes = len(retained)
+				c.outOfOrderUnread.Store(int64(len(retained)))
+
+				return false, false
+			}
+		} else if len(existing) < tcpMaximumOutOfOrder {
+			last := existing[len(existing)-1]
+
+			if !last.fin && tcpSequenceGreater(existing[0].sequence, next) {
+				tailEnd := (last.sequence - next) + uint32(len(last.payload))
+				if distance >= tailEnd {
+					if maximumPayload := int(receiveWindow - distance); len(payload) > maximumPayload {
+						payload = payload[:maximumPayload]
+					}
+
+					if len(payload) != 0 && *outOfOrderBytes+len(payload) <= limit {
+						retained := retainTCPPayload(payload, owner)
+						if cap(existing) == len(existing) && len(existing)*2 > tcpMaximumOutOfOrder {
+							grown := make([]tcpReceivedPiece, len(existing), tcpMaximumOutOfOrder)
+							copy(grown, existing)
+							existing = grown
+						}
+
+						existing = append(existing, tcpReceivedPiece{sequence: sequence, payload: retained})
+						*outOfOrder = existing
+						*outOfOrderBytes += len(retained)
+						c.outOfOrderUnread.Store(int64(*outOfOrderBytes))
+
+						return false, false
+					}
+				}
+			}
+		}
+	}
 	if len(*outOfOrder) >= tcpMaximumOutOfOrder && *outOfOrderBytes <= limit && tcpSequenceGreater((*outOfOrder)[0].sequence, next) {
 		last := (*outOfOrder)[len(*outOfOrder)-1]
 		tailEnd := last.sequence + uint32(len(last.payload))
@@ -12121,12 +12259,11 @@ func (c *TCPConn) receiveTCPOutOfOrder(receiveNext *uint32, receiveWindow uint32
 	incomingFINSequence := sequence + uint32(originalPayloadSize)
 	var existingFINSequence uint32
 	hasExistingFIN := false
-	for _, existing := range *outOfOrder {
-		if existing.fin {
-			existingFINSequence = existing.sequence + uint32(len(existing.payload))
-			hasExistingFIN = true
-			break
-		}
+
+	if n := len(*outOfOrder); n > 0 && (*outOfOrder)[n-1].fin {
+		last := (*outOfOrder)[n-1]
+		existingFINSequence = last.sequence + uint32(len(last.payload))
+		hasExistingFIN = true
 	}
 	if hasExistingFIN {
 		// An earlier FIN terminates the stream before a previously queued FIN.
@@ -12146,7 +12283,21 @@ func (c *TCPConn) receiveTCPOutOfOrder(receiveNext *uint32, receiveWindow uint32
 	if len(payload) != 0 {
 		start, end := distance, distance+uint32(len(payload))
 		cursor := start
-		for _, existing := range *outOfOrder {
+		existingPieces := *outOfOrder
+		lo, hi := 0, len(existingPieces)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			existing := existingPieces[mid]
+			existingEnd := (existing.sequence - next) + uint32(len(existing.payload))
+			if existingEnd <= start {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+
+		for i := lo; i < len(existingPieces); i++ {
+			existing := existingPieces[i]
 			existingStart := existing.sequence - next
 			existingEnd := existingStart + uint32(len(existing.payload))
 			if existingEnd <= cursor {
@@ -12241,16 +12392,94 @@ func (c *TCPConn) receiveTCPOutOfOrder(receiveNext *uint32, receiveWindow uint32
 	return delivered, closed
 }
 
+func tcpReceivedPieceLess(receiveNext uint32, left, right tcpReceivedPiece) bool {
+	leftOffset, rightOffset := left.sequence-receiveNext, right.sequence-receiveNext
+	if leftOffset != rightOffset {
+		return leftOffset < rightOffset
+	}
+
+	return len(left.payload) > len(right.payload)
+}
+
+func mergeSortTCPReceivedPieces(receiveNext uint32, dst, tmp []tcpReceivedPiece) {
+	n := len(dst)
+	if n <= 16 {
+		for i := 1; i < n; i++ {
+			key := dst[i]
+			j := i
+			for j > 0 && tcpReceivedPieceLess(receiveNext, key, dst[j-1]) {
+				dst[j] = dst[j-1]
+				j--
+			}
+			dst[j] = key
+		}
+
+		return
+	}
+
+	mid := n / 2
+	mergeSortTCPReceivedPieces(receiveNext, dst[:mid], tmp[:mid])
+	mergeSortTCPReceivedPieces(receiveNext, dst[mid:], tmp[mid:])
+	if !tcpReceivedPieceLess(receiveNext, dst[mid], dst[mid-1]) {
+		return
+	}
+
+	copy(tmp[:mid], dst[:mid])
+	i, j, k := 0, mid, 0
+	for i < mid && j < n {
+		if tcpReceivedPieceLess(receiveNext, dst[j], tmp[i]) {
+			dst[k] = dst[j]
+			j++
+		} else {
+			dst[k] = tmp[i]
+			i++
+		}
+		k++
+	}
+
+	if i < mid {
+		copy(dst[k:], tmp[i:mid])
+	}
+}
+
+func sortTCPReceivedPieces(receiveNext uint32, pieces []tcpReceivedPiece) {
+	n := len(pieces)
+	if n < 2 {
+		return
+	}
+
+	outOfOrder := 0
+	for i := 1; i < n; i++ {
+		if tcpReceivedPieceLess(receiveNext, pieces[i], pieces[i-1]) {
+			outOfOrder++
+			if outOfOrder > 8 && n > 32 {
+				tmp := make([]tcpReceivedPiece, n)
+				mergeSortTCPReceivedPieces(receiveNext, pieces, tmp)
+
+				return
+			}
+
+			key := pieces[i]
+			lo, hi := 0, i
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if tcpReceivedPieceLess(receiveNext, key, pieces[mid]) {
+					hi = mid
+				} else {
+					lo = mid + 1
+				}
+			}
+
+			copy(pieces[lo+1:i+1], pieces[lo:i])
+			pieces[lo] = key
+		}
+	}
+}
+
 // normalizeTCPReceivedPieces sorts, removes overlaps, and truncates ranges at
 // the first accepted FIN.
 func normalizeTCPReceivedPieces(receiveNext uint32, pieces []tcpReceivedPiece) []tcpReceivedPiece {
-	sort.SliceStable(pieces, func(left, right int) bool {
-		leftOffset, rightOffset := pieces[left].sequence-receiveNext, pieces[right].sequence-receiveNext
-		if leftOffset != rightOffset {
-			return leftOffset < rightOffset
-		}
-		return len(pieces[left].payload) > len(pieces[right].payload)
-	})
+	sortTCPReceivedPieces(receiveNext, pieces)
 	var finOffset uint32
 	hasFIN := false
 	for _, piece := range pieces {
