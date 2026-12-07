@@ -1323,3 +1323,33 @@ func BenchmarkTCPRXChecksumOffload(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkTCPOutOfOrderBurstAndSACK(b *testing.B) {
+	const burstSize = 512
+	payloads := make([][]byte, burstSize)
+	for i := range payloads {
+		p := make([]byte, 1360)
+		p[0] = byte(i)
+		payloads[i] = p
+	}
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for iter := 0; iter < b.N; iter++ {
+		conn := &TCPConn{receiveCapacity: 2 * 1024 * 1024, readNotify: make(chan struct{})}
+		next := uint32(10000)
+		var pieces []tcpReceivedPiece
+		retained := 0
+		var ws [34]byte
+
+		for i := 0; i < burstSize; i++ {
+			seq := next + uint32((i+1)*1360)
+			dsack, haveDSACK := tcpDuplicateSACKBlock(seq, len(payloads[i]), false, next, pieces)
+			conn.receiveTCPOutOfOrder(&next, 2*1024*1024, 0, seq, payloads[i], payloads[i], false, &pieces, &retained)
+			_ = tcpSACKOptions(pieces, seq, 3, dsack, haveDSACK, &ws)
+		}
+
+		midSeq := next + uint32(256*1360)
+		_, _ = tcpDuplicateSACKBlock(midSeq, 1360, false, next, pieces)
+	}
+}
